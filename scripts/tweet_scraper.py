@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """
-Fixed Tweet Scraper for TwitterAPI.io (High-Capacity Staggered Version)
+Date-sliced tweet scraper
 
 Scrapes tweets while ensuring an even distribution across the date range.
 
 USAGE:
-    python tweet_scraper.py "<query>" <start_date> <end_date> <max_tweets>
+    python tweet_scraper.py "<query>" <start_date> <end_date> <max_tweets> [--blipbird]
+    --blipbird uses BLIPBIRD_API_KEY. Pages are billed before the local limits.
 
 EXAMPLE:
-    python tweet_scraper.py "PLTR OR $PLTR" 2024-10-01 2024-03-01 150000
+    python tweet_scraper.py "PLTR OR $PLTR" 2024-10-01 2024-10-02 100
 """
 
+import argparse
 import os
-import sys
 import requests
 import pandas as pd
 from dotenv import load_dotenv
@@ -22,9 +23,8 @@ from datetime import datetime, timedelta
 # Configure logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
-load_dotenv()  # Load variables from .env file if present
 
-def scrape_tweets(api_key: str, query: str, start_date: str, end_date: str, max_tweets=150000):
+def scrape_tweets(api_key: str, query: str, start_date: str, end_date: str, max_tweets=150000, *, blipbird=False):
     """
     Scrape tweets with a per-day limit to distribute results evenly.
 
@@ -35,7 +35,15 @@ def scrape_tweets(api_key: str, query: str, start_date: str, end_date: str, max_
     :param max_tweets: Maximum number of tweets to retrieve in total.
     :return: List of tweet dicts.
     """
-    base_url = "https://api.twitterapi.io/twitter/tweet/advanced_search"
+    if blipbird:
+        if api_key is not None:
+            raise ValueError("Do not pass a TwitterAPI.io key in Blipbird mode")
+        api_key = os.getenv("BLIPBIRD_API_KEY", "").strip()
+        if not api_key:
+            raise ValueError("Set BLIPBIRD_API_KEY for --blipbird")
+        base_url = "https://api.blipbird.com/twitter/tweet/advanced_search"
+    else:
+        base_url = "https://api.twitterapi.io/twitter/tweet/advanced_search"
     tweets_data = []
     total_tweets = 0
     daily_limit = min(1000, max_tweets)  # Max tweets per day
@@ -52,6 +60,7 @@ def scrape_tweets(api_key: str, query: str, start_date: str, end_date: str, max_
         query_with_time = f"({query}) since:{day_str} until:{next_day_str} -filter:replies lang:en"
         tweet_count = 0
         next_cursor = None
+        seen_cursors = set()
 
         while tweet_count < daily_limit and total_tweets < max_tweets:
             params = {
@@ -63,15 +72,20 @@ def scrape_tweets(api_key: str, query: str, start_date: str, end_date: str, max_
             headers = {"X-API-Key": api_key}
 
             logging.info(f"Query: {query_with_time}")  # Debugging: Log actual query
-            response = requests.get(base_url, headers=headers, params={k: v for k, v in params.items() if v is not None})
-
+            if blipbird:
+                params.pop("max_results")
+            response = requests.get(
+                base_url, headers=headers, params={k: v for k, v in params.items() if v is not None},
+                timeout=30, allow_redirects=False,
+            )
             if response.status_code != 200:
-                logging.error(f"API request failed: {response.status_code} - {response.text}")
-                break  # Stop querying for this day if an error occurs
+                raise RuntimeError(f"Search for {day_str} failed (HTTP {response.status_code})")
 
             data = response.json()
+            if data.get("status") == "error" or not isinstance(data.get("tweets"), list):
+                raise RuntimeError(f"Invalid search page for {day_str}")
 
-            if 'tweets' not in data or not data['tweets']:
+            if not data['tweets']:
                 logging.info(f"No tweets found for {day_str}. Moving to next day.")
                 break  # Move to next day
 
@@ -91,8 +105,11 @@ def scrape_tweets(api_key: str, query: str, start_date: str, end_date: str, max_
                     break  # Stop if we hit max tweets
 
             next_cursor = data.get('next_cursor', None)
-            if not next_cursor:
-                break  # Stop paging if no more results
+            if not next_cursor or not data.get("has_next_page", True):
+                break
+            if next_cursor in seen_cursors:
+                raise RuntimeError(f"Repeated search cursor for {day_str}")
+            seen_cursors.add(next_cursor)
 
         start_dt += timedelta(days=1)  # Move to next day
 
@@ -100,24 +117,23 @@ def scrape_tweets(api_key: str, query: str, start_date: str, end_date: str, max_
     return tweets_data[:max_tweets]
 
 def main():
-    if len(sys.argv) < 5:
-        print("Usage: python tweet_scraper.py <query> <start_date> <end_date> <max_tweets>")
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("query")
+    parser.add_argument("start_date")
+    parser.add_argument("end_date")
+    parser.add_argument("max_tweets", type=int)
+    parser.add_argument("--blipbird", action="store_true", help="Use paid search with BLIPBIRD_API_KEY")
+    args = parser.parse_args()
+    query, start_date, end_date = args.query, args.start_date, args.end_date
+    load_dotenv()
+    api_key = None if args.blipbird else os.getenv("TWITTERAPI_IO_KEY")
+    if not args.blipbird and not api_key:
+        parser.error("Set TWITTERAPI_IO_KEY for the legacy provider")
 
-    query = sys.argv[1]       
-    start_date = sys.argv[2]  
-    end_date = sys.argv[3]    
-    max_tweets = int(sys.argv[4])
-    
-    # Get API key from environment variable
-    API_KEY = os.getenv("TWITTERAPI_IO_KEY")
-    if not API_KEY:
-        logging.error("Error: TWITTERAPI_IO_KEY environment variable is not set.")
-        sys.exit(1)
-
-    logging.info(f"Scraping up to {max_tweets} tweets for: '{query}' from {start_date} to {end_date}")
-    
-    tweets = scrape_tweets(API_KEY, query, start_date, end_date, max_tweets)
+    tweets = scrape_tweets(api_key, query, start_date, end_date, args.max_tweets, blipbird=args.blipbird)
+    if not tweets:
+        logging.warning("No tweets found. Existing CSV left unchanged.")
+        return
     df = pd.DataFrame(tweets)
     
     # Save results to CSV
